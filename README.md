@@ -154,7 +154,13 @@ one offers **Restore**, after which tidying leaves it alone.
 ![Voice map showing learned voices as colored clouds of samples, with close voices joined by dashed lines and a findings list](docs/images/voice-map.png)
 
 Use Meeting details… to title the meeting and place attendees in the room or on
-the remote end before re-rendering the transcript.
+the remote end before re-rendering the transcript. The session panel then lists
+the attendees; **Show on voice map** opens the map with only their voices, to
+check who has a learned voice and which of them sound alike. Other people an
+attendee could be taken for, through a close voice or a sample that sounds
+like them, stay on the map dimmed, and findings about them alone are left out.
+A banner names attendees without a learned voice; **Show all voices** goes
+back to everyone.
 
 ![Meeting details dialog with a title and local and remote attendees](docs/images/meeting-details.png)
 

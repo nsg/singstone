@@ -10,7 +10,7 @@
 //! far from its centroid, which would otherwise draw each cloud as a ring.
 
 use crate::speaker::classify::{self, Flag, Review, distance, median, nearest};
-use crate::speaker::database::{PruneReason, SpeakerDatabase};
+use crate::speaker::database::{PruneReason, SpeakerDatabase, canonical_name_key};
 use crate::speaker::embedding::{mean_normalized, topk_mean};
 use crate::speaker::tidy::{self, Verdict};
 
@@ -155,13 +155,13 @@ impl VoiceMap {
         threshold: f32,
     ) -> Self {
         let count = names.len();
+        let close_pairs = close_pairs(&review, threshold);
         let center_distance = review.center_distance;
         let (centers, stress) = layout_centers(&center_distance);
 
         let mut dots = Vec::new();
         let mut removed_dots = Vec::new();
         let mut flagged = Vec::new();
-        let mut pair_scores = vec![vec![None::<f32>; count]; count];
         let mut people = Vec::with_capacity(count);
         for (person, verdicts) in review.people.into_iter().enumerate() {
             let own = samples[person];
@@ -173,13 +173,7 @@ impl VoiceMap {
             let shell = shell_offset(&similarities);
             let directions = principal_directions(own, &centroids[person]);
             let first_dot = dots.len();
-            let mut cross = vec![Vec::new(); count];
             for (sample, (vector, verdict)) in own.iter().zip(verdicts.samples).enumerate() {
-                for &(other, score) in &verdict.scores {
-                    if verdicts.rivals.contains(&other) {
-                        cross[other].push(score);
-                    }
-                }
                 let to_centroids = centroids
                     .iter()
                     .map(|centroid| distance(vector.as_ref(), centroid))
@@ -239,9 +233,6 @@ impl VoiceMap {
                     removed: None,
                 });
             }
-            for other in verdicts.rivals {
-                pair_scores[person][other] = median(&cross[other]);
-            }
             let mine = &dots[first_dot..];
             people.push(Person {
                 name: names[person].clone(),
@@ -269,20 +260,6 @@ impl VoiceMap {
             person.radius = quantile(&radii, 0.8).unwrap_or(0.0).max(0.02);
         }
 
-        let mut close_pairs = Vec::new();
-        for (a, row) in pair_scores.iter().enumerate() {
-            for (b, &forward) in row.iter().enumerate().skip(a + 1) {
-                let score = [forward, pair_scores[b][a]]
-                    .into_iter()
-                    .flatten()
-                    .reduce(f32::max);
-                if let Some(score) = score.filter(|score| *score >= threshold - CLOSE_MARGIN) {
-                    close_pairs.push(ClosePair { a, b, score });
-                }
-            }
-        }
-        close_pairs.sort_by(|l, r| r.score.total_cmp(&l.score));
-
         Self {
             people,
             dots,
@@ -292,6 +269,82 @@ impl VoiceMap {
             stress,
         }
     }
+}
+
+/// Pairs of people whose samples score close to each other, closest first.
+fn close_pairs(review: &Review, threshold: f32) -> Vec<ClosePair> {
+    let count = review.people.len();
+    let mut pair_scores = vec![vec![None::<f32>; count]; count];
+    for (person, verdicts) in review.people.iter().enumerate() {
+        let mut cross = vec![Vec::new(); count];
+        for verdict in &verdicts.samples {
+            for &(other, score) in &verdict.scores {
+                if verdicts.rivals.contains(&other) {
+                    cross[other].push(score);
+                }
+            }
+        }
+        for &other in &verdicts.rivals {
+            pair_scores[person][other] = median(&cross[other]);
+        }
+    }
+    let mut close_pairs = Vec::new();
+    for (a, row) in pair_scores.iter().enumerate() {
+        for (b, &forward) in row.iter().enumerate().skip(a + 1) {
+            let score = [forward, pair_scores[b][a]]
+                .into_iter()
+                .flatten()
+                .reduce(f32::max);
+            if let Some(score) = score.filter(|score| *score >= threshold - CLOSE_MARGIN) {
+                close_pairs.push(ClosePair { a, b, score });
+            }
+        }
+    }
+    close_pairs.sort_by(|l, r| r.score.total_cmp(&l.score));
+    close_pairs
+}
+
+/// The people besides `names` that one of them could be taken for, or taken
+/// for one of them: the other voice of each close pair and the other side of
+/// each stray sample, as `VoiceMap::build` finds them.
+pub fn mistakable_for(database: &SpeakerDatabase, names: &[String], threshold: f32) -> Vec<String> {
+    let (people, records) = tidy::reviewed_people(database);
+    let samples = records
+        .iter()
+        .map(|record| record.samples.as_slice())
+        .collect::<Vec<_>>();
+    let centroids = samples
+        .iter()
+        .map(|samples| mean_normalized(samples).unwrap_or_default())
+        .collect::<Vec<_>>();
+    let review = classify::review(&samples, &centroids, threshold);
+    let keys = names
+        .iter()
+        .map(|name| canonical_name_key(name))
+        .collect::<Vec<_>>();
+    let named = |person: usize| keys.contains(&canonical_name_key(&people[person]));
+    let strays = review
+        .people
+        .iter()
+        .enumerate()
+        .flat_map(|(person, verdicts)| {
+            verdicts
+                .samples
+                .iter()
+                .filter(|sample| sample.flag == Flag::Stray)
+                .filter_map(move |sample| Some((person, sample.rival?.0)))
+        });
+    let pairs = close_pairs(&review, threshold)
+        .into_iter()
+        .map(|pair| (pair.a, pair.b));
+    let mut others = pairs
+        .chain(strays)
+        .filter(|&(a, b)| named(a) != named(b))
+        .map(|(a, b)| if named(a) { b } else { a })
+        .collect::<Vec<_>>();
+    others.sort_unstable();
+    others.dedup();
+    others.into_iter().map(|i| people[i].clone()).collect()
 }
 
 fn planar_distance(a: [f32; 2], b: [f32; 2]) -> f32 {
@@ -649,6 +702,31 @@ pub fn assign_colors(centers: &[[f32; 2]], palette: &[[f32; 3]]) -> Vec<usize> {
     colors.into_iter().map(|c| c.unwrap_or(0)).collect()
 }
 
+/// Keeps only the learned voices of `names`, matched as typed names are, and
+/// returns the names that have no learned voice.
+pub fn keep_people(database: &mut SpeakerDatabase, names: &[String]) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut missing = Vec::new();
+    for name in names {
+        let key = canonical_name_key(name);
+        if key.is_empty() || keys.contains(&key) {
+            continue;
+        }
+        let learned = database
+            .speakers
+            .iter()
+            .any(|(saved, record)| canonical_name_key(saved) == key && !record.samples.is_empty());
+        if !learned {
+            missing.push(name.trim().to_owned());
+        }
+        keys.push(key);
+    }
+    database
+        .speakers
+        .retain(|name, _| keys.contains(&canonical_name_key(name)));
+    missing
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,6 +767,73 @@ mod tests {
             .collect::<Vec<_>>();
         let refs = clouds.iter().map(Vec::as_slice).collect::<Vec<_>>();
         VoiceMap::from_parts(names, &refs, &centroids, 0.72)
+    }
+
+    #[test]
+    fn keeps_only_named_people_and_reports_those_without_a_voice() {
+        use crate::speaker::database::{EmbeddingModelIdentity, SpeakerRecord};
+        let mut database = SpeakerDatabase::empty(EmbeddingModelIdentity {
+            name: "m".into(),
+            sha256: "x".into(),
+            dimension: 2,
+        });
+        database.speakers.insert(
+            "Alice Smith".into(),
+            SpeakerRecord::settled(vec![vec![1.0, 0.0]]),
+        );
+        database
+            .speakers
+            .insert("Bob".into(), SpeakerRecord::default());
+        database
+            .speakers
+            .insert("Carol".into(), SpeakerRecord::settled(vec![vec![0.0, 1.0]]));
+        let names = ["alice  smith", "Bob", " Dana ", "Alice Smith"].map(String::from);
+
+        let missing = keep_people(&mut database, &names);
+
+        assert_eq!(missing, ["Bob", "Dana"]);
+        assert_eq!(
+            database.speakers.keys().collect::<Vec<_>>(),
+            ["Alice Smith", "Bob"]
+        );
+    }
+
+    #[test]
+    fn finds_who_named_people_could_be_taken_for() {
+        use crate::speaker::database::{EmbeddingModelIdentity, SpeakerRecord};
+        let near = |base: usize, other: usize| {
+            unit(
+                axis(16, base)
+                    .iter()
+                    .zip(axis(16, other))
+                    .map(|(x, y)| x + 0.15 * y)
+                    .collect(),
+            )
+        };
+        let bob = cloud(&axis(16, 4), 12, 0.05, 5);
+        let mut ann = cloud(&axis(16, 0), 12, 0.05, 0);
+        ann.push(bob[0].clone());
+        let mut database = SpeakerDatabase::empty(EmbeddingModelIdentity {
+            name: "m".into(),
+            sha256: "x".into(),
+            dimension: 16,
+        });
+        for (name, samples) in [
+            ("Ann", ann),
+            ("Bob", bob),
+            ("Cleo", cloud(&axis(16, 8), 10, 0.05, 8)),
+            ("Dora", cloud(&near(8, 9), 10, 0.05, 3)),
+            ("Eve", cloud(&axis(16, 12), 10, 0.05, 2)),
+        ] {
+            database
+                .speakers
+                .insert(name.into(), SpeakerRecord::settled(samples));
+        }
+
+        let names = ["ann", "Cleo"].map(String::from);
+        assert_eq!(mistakable_for(&database, &names, 0.72), ["Bob", "Dora"]);
+        let names = ["Bob".to_owned()];
+        assert_eq!(mistakable_for(&database, &names, 0.72), ["Ann"]);
     }
 
     #[test]

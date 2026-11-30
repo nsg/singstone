@@ -56,7 +56,7 @@ use self::queue::{
     JobState, Outcome as QueueOutcome, ProcessingQueue, finished_banner_text, ordinal,
 };
 use self::timeline_layout::{TimelineLayout, TimelineRow, timeline_rows};
-use self::voice_map::VoiceMapView;
+use self::voice_map::{AttendeeFilter, VoiceMapView};
 use self::wrap_layout::WrapLayout;
 
 const APP_ID: &str = "io.github.nsg.Singstone";
@@ -288,7 +288,10 @@ struct SessionDetail {
     tidy_notice: adw::Banner,
     config: Rc<RefCell<GuiConfig>>,
     toasts: adw::ToastOverlay,
+    open_voice_map: Rc<RefCell<Option<OpenVoiceMap>>>,
 }
+
+type OpenVoiceMap = Rc<dyn Fn(AttendeeFilter)>;
 
 #[derive(Clone)]
 struct ProcessingView {
@@ -896,6 +899,19 @@ fn build_window(app: &adw::Application) {
     stack.set_visible_child_name("session");
     content_toolbar.set_content(Some(&stack));
 
+    let map_for_speakers = speakers_page.map.clone();
+    speakers.connect_clicked(move |_| map_for_speakers.set_attendees(None));
+    {
+        let page = speakers_page.clone();
+        let stack = stack.clone();
+        let session_list = session_list.clone();
+        *detail.open_voice_map.borrow_mut() = Some(Rc::new(move |filter| {
+            page.map.set_attendees(Some(filter));
+            page.views.set_visible_child_name("map");
+            session_list.unselect_all();
+            stack.set_visible_child_name("speakers");
+        }));
+    }
     for (button, page_name) in [
         (&new_recording, "new"),
         (&speakers, "speakers"),
@@ -1688,6 +1704,7 @@ fn build_session_detail(
         tidy_notice: tidy_notice.clone(),
         config: config.clone(),
         toasts: toasts.clone(),
+        open_voice_map: Rc::new(RefCell::new(None)),
     };
     for button in [&detail.hide_mic, &detail.hide_system] {
         let detail_for_toggle = detail.clone();
@@ -5909,6 +5926,9 @@ impl SessionDetail {
             meeting.append(&whole);
             self.metadata.append(&meeting);
         }
+        if let Some(row) = self.attendees_row(&session, &title) {
+            self.metadata.append(&row);
+        }
         let audio = match (manifest.mic.enabled, manifest.system.enabled) {
             (true, true) => "Microphone + system",
             (true, false) => "Microphone",
@@ -6171,6 +6191,46 @@ impl SessionDetail {
             queue_state,
             self.cancel_requested.get(),
         ));
+    }
+
+    /// The meeting's named attendees, with a way to see only their voices.
+    fn attendees_row(&self, session: &Session, title: &str) -> Option<gtk::Box> {
+        let meeting = meeting::read_details(&session.meeting_path()).ok()??;
+        let names = meeting
+            .local
+            .known
+            .iter()
+            .chain(&meeting.remote.known)
+            .cloned()
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            return None;
+        }
+        let row = property_row("Attendees", &names.join(", "));
+        let button = gtk::Button::with_label("Show on voice map");
+        button.add_css_class("flat");
+        button.add_css_class("meeting-whole");
+        button.set_halign(gtk::Align::Start);
+        button.set_tooltip_text(Some(
+            "Open the voice map with only this meeting's attendees, to see whose voices are learned and which sound alike",
+        ));
+        let filter = AttendeeFilter {
+            meeting: if meeting.title.is_empty() {
+                title.to_owned()
+            } else {
+                meeting.title
+            },
+            names,
+        };
+        let open = self.open_voice_map.clone();
+        button.connect_clicked(move |_| {
+            let open = open.borrow().clone();
+            if let Some(open) = open {
+                open(filter.clone());
+            }
+        });
+        row.append(&button);
+        Some(row)
     }
 
     /// Shows "Name all voices"; the checkbox applies only when the meeting

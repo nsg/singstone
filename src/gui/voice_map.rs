@@ -1,7 +1,7 @@
 use crate::speaker::classify::Flag as DotFlag;
 use crate::speaker::database::{PruneReason, SpeakerDatabase, unix_now};
 use crate::speaker::tidy::{RESTORE_PERIOD, Verdict};
-use crate::speaker::voice_map::{Dot, VoiceMap, assign_colors};
+use crate::speaker::voice_map::{Dot, VoiceMap, assign_colors, keep_people, mistakable_for};
 use crate::types::DEFAULT_SPEAKER_THRESHOLD;
 use adw::prelude::*;
 use gtk::{cairo, gio, glib};
@@ -30,6 +30,21 @@ const MIN_LISTED_OUTLIERS: usize = 3;
 
 /// Hues avoid the red and amber kept for problem marks.
 const HUES: [f64; 8] = [145.0, 175.0, 200.0, 235.0, 265.0, 295.0, 325.0, 350.0];
+
+/// The attendees of one meeting, the only people a filtered map shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttendeeFilter {
+    pub meeting: String,
+    pub names: Vec<String>,
+}
+
+struct Loaded {
+    map: Result<Option<VoiceMap>, String>,
+    /// Attendees without a learned voice.
+    missing: Vec<String>,
+    /// People shown beside the attendees because one could be taken for the other.
+    guests: Vec<String>,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hover {
@@ -75,12 +90,25 @@ struct State {
     show_removed: bool,
     generation: u64,
     scene: Option<(SceneKey, cairo::ImageSurface)>,
-    loaded: Option<(PathBuf, Option<SystemTime>)>,
+    path: Option<PathBuf>,
+    loaded: Option<(PathBuf, Option<SystemTime>, Option<AttendeeFilter>)>,
     loading: bool,
+    filter: Option<AttendeeFilter>,
+    missing: Vec<String>,
+    /// People the map shows dimmed while nobody is in focus.
+    guests: Vec<usize>,
     action: Option<SampleAction>,
 }
 
 impl State {
+    fn faded(&self, person: usize) -> bool {
+        if self.focus.is_empty() {
+            self.guests.contains(&person)
+        } else {
+            !self.focus.contains(&person)
+        }
+    }
+
     fn base_scale(&self, width: f64, height: f64) -> f64 {
         let x = (width - 2.0 * PADDING).max(40.0) / self.world_span[0].max(1e-3);
         let y = (height - 2.0 * PADDING).max(40.0) / self.world_span[1].max(1e-3);
@@ -191,10 +219,12 @@ type Callback = Box<dyn Fn()>;
 #[derive(Clone)]
 pub struct VoiceMapView {
     pub root: gtk::Box,
+    banner: adw::Banner,
     area: gtk::DrawingArea,
     canvas_stack: gtk::Stack,
     status: adw::StatusPage,
     side: gtk::Box,
+    findings_title: gtk::Label,
     findings: gtk::ListBox,
     voices: gtk::ListBox,
     summary: gtk::Label,
@@ -299,9 +329,15 @@ impl VoiceMapView {
         let side_panel = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         side_panel.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         side_panel.append(&side_scroll);
-        let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        root.append(&canvas_stack);
-        root.append(&side_panel);
+        let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        body.set_vexpand(true);
+        body.append(&canvas_stack);
+        body.append(&side_panel);
+        let banner = adw::Banner::new("");
+        banner.set_button_label(Some("Show all voices"));
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&banner);
+        root.append(&body);
 
         let menu = gtk::PopoverMenu::from_model(None::<&gio::MenuModel>);
         menu.set_has_arrow(false);
@@ -314,10 +350,12 @@ impl VoiceMapView {
 
         let view = Self {
             root,
+            banner,
             area,
             canvas_stack,
             status,
             side: side_panel,
+            findings_title,
             findings,
             voices,
             summary,
@@ -328,6 +366,53 @@ impl VoiceMapView {
         };
         view.wire(&problems, &removed, &fit);
         view
+    }
+
+    /// Narrows the map to one meeting's attendees, or widens it to everyone,
+    /// from the next load on.
+    pub fn set_attendees(&self, filter: Option<AttendeeFilter>) {
+        let mut state = self.state.borrow_mut();
+        if state.filter == filter {
+            return;
+        }
+        state.filter = filter;
+        state.missing.clear();
+        state.guests.clear();
+        state.map = None;
+        state.loaded = None;
+        let path = state.path.clone();
+        drop(state);
+        self.canvas_stack.set_visible_child_name("loading");
+        self.fill_side(None, &[]);
+        self.update_banner();
+        // Hidden, the map loads when shown.
+        if let Some(path) = path.filter(|_| self.root.is_mapped()) {
+            self.load(&path);
+        }
+    }
+
+    fn update_banner(&self) {
+        let state = self.state.borrow();
+        let Some(filter) = &state.filter else {
+            self.banner.set_revealed(false);
+            return;
+        };
+        let mut title = if filter.meeting.is_empty() {
+            "The meeting's attendees".to_owned()
+        } else {
+            format!("Attendees of “{}”", filter.meeting)
+        };
+        if !state.guests.is_empty() {
+            title.push_str(" · dimmed: others who sound like them");
+        }
+        if !state.missing.is_empty() {
+            title.push_str(&format!(
+                " · no learned voice for {}",
+                state.missing.join(", ")
+            ));
+        }
+        self.banner.set_title(&glib::markup_escape_text(&title));
+        self.banner.set_revealed(true);
     }
 
     /// Calls `callback` after a sample was removed or restored here.
@@ -471,6 +556,9 @@ impl VoiceMapView {
             }
         });
         let view = self.clone();
+        self.banner
+            .connect_button_clicked(move |_| view.set_attendees(None));
+        let view = self.clone();
         fit.connect_clicked(move |_| {
             let mut state = view.state.borrow_mut();
             state.zoom = 1.0;
@@ -524,7 +612,7 @@ impl VoiceMapView {
     }
 
     fn apply(&self, action: SampleAction) {
-        let Some(path) = self.state.borrow().loaded.as_ref().map(|(p, _)| p.clone()) else {
+        let Some(path) = self.state.borrow().loaded.as_ref().map(|(p, ..)| p.clone()) else {
             return;
         };
         let result = SpeakerDatabase::update(&path, |database| {
@@ -585,36 +673,59 @@ impl VoiceMapView {
         self.area.queue_draw();
     }
 
-    /// Recomputes the map when the database changed since the last load.
+    /// Recomputes the map when the database or the attendee filter changed
+    /// since the last load.
     pub fn load(&self, path: &Path) {
         let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        {
-            let state = self.state.borrow();
+        let filter = {
+            let mut state = self.state.borrow_mut();
+            state.path = Some(path.to_path_buf());
             if state.loading
                 || state
                     .loaded
                     .as_ref()
-                    .is_some_and(|(p, s)| p == path && *s == stamp)
+                    .is_some_and(|(p, s, f)| p == path && *s == stamp && *f == state.filter)
             {
                 return;
             }
-        }
-        self.state.borrow_mut().loading = true;
+            state.loading = true;
+            state.filter.clone()
+        };
         self.canvas_stack.set_visible_child_name("loading");
         let result = Arc::new(Mutex::new(None));
         let thread_result = result.clone();
         let db_path = path.to_path_buf();
+        let names = filter.as_ref().map(|filter| filter.names.clone());
         std::thread::spawn(move || {
-            let map = match SpeakerDatabase::load(&db_path) {
-                Ok(database) => Ok(Some(VoiceMap::build(
-                    &database,
-                    DEFAULT_SPEAKER_THRESHOLD,
-                    unix_now(),
-                ))),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(error.to_string()),
+            let loaded = match SpeakerDatabase::load(&db_path) {
+                Ok(mut database) => {
+                    let (missing, guests) = match names {
+                        Some(names) => {
+                            let guests =
+                                mistakable_for(&database, &names, DEFAULT_SPEAKER_THRESHOLD);
+                            let shown = [names, guests.clone()].concat();
+                            (keep_people(&mut database, &shown), guests)
+                        }
+                        None => Default::default(),
+                    };
+                    let map = VoiceMap::build(&database, DEFAULT_SPEAKER_THRESHOLD, unix_now());
+                    Loaded {
+                        map: Ok(Some(map)),
+                        missing,
+                        guests,
+                    }
+                }
+                Err(error) => Loaded {
+                    map: if error.kind() == io::ErrorKind::NotFound {
+                        Ok(None)
+                    } else {
+                        Err(error.to_string())
+                    },
+                    missing: names.unwrap_or_default(),
+                    guests: Vec::new(),
+                },
             };
-            *thread_result.lock().expect("voice map mutex") = Some(map);
+            *thread_result.lock().expect("voice map mutex") = Some(loaded);
         });
         let view = self.clone();
         let path = path.to_path_buf();
@@ -622,8 +733,21 @@ impl VoiceMapView {
             let Some(result) = result.lock().expect("voice map mutex").take() else {
                 return glib::ControlFlow::Continue;
             };
-            let loaded = result.is_ok();
-            view.show(result, path.clone(), stamp);
+            let superseded = {
+                let mut state = view.state.borrow_mut();
+                let superseded =
+                    state.filter != filter || state.path.as_deref() != Some(path.as_path());
+                if superseded {
+                    state.loading = false;
+                }
+                superseded.then(|| state.path.clone()).flatten()
+            };
+            if let Some(latest) = superseded {
+                view.load(&latest);
+                return glib::ControlFlow::Break;
+            }
+            let loaded = result.map.is_ok();
+            view.show(result, path.clone(), stamp, filter.clone());
             if loaded {
                 // The database may have changed while the map was computed.
                 view.load(&path);
@@ -634,14 +758,27 @@ impl VoiceMapView {
 
     fn show(
         &self,
-        result: Result<Option<VoiceMap>, String>,
+        loaded: Loaded,
         path: PathBuf,
         stamp: Option<SystemTime>,
+        filter: Option<AttendeeFilter>,
     ) {
+        let Loaded {
+            map: result,
+            missing,
+            guests,
+        } = loaded;
         let mut state = self.state.borrow_mut();
         state.loading = false;
-        state.loaded = result.is_ok().then_some((path, stamp));
+        state.missing = missing;
+        state.loaded = result.is_ok().then_some((path, stamp, filter.clone()));
         match &result {
+            Ok(_) if filter.is_some() => {
+                self.status.set_title("No attendee has a learned voice");
+                self.status.set_description(Some(
+                    "Name the attendees in this meeting's transcript to teach Singstone their voices",
+                ));
+            }
             Ok(_) => {
                 self.status.set_title("No learned voices yet");
                 self.status.set_description(Some(
@@ -657,9 +794,11 @@ impl VoiceMapView {
         let map = result.ok().flatten().filter(|map| !map.people.is_empty());
         let Some(map) = map else {
             state.map = None;
+            state.guests.clear();
             drop(state);
             self.canvas_stack.set_visible_child_name("empty");
             self.fill_side(None, &[]);
+            self.update_banner();
             return;
         };
         // After a sample is removed or restored, keep the view where it was.
@@ -695,6 +834,9 @@ impl VoiceMapView {
         }
         state.hover = None;
         state.generation += 1;
+        state.guests = (0..map.people.len())
+            .filter(|&i| guests.contains(&map.people[i].name))
+            .collect();
         let colors = state.colors.clone();
         state.map = Some(map);
         drop(state);
@@ -702,6 +844,7 @@ impl VoiceMapView {
         let state = self.state.borrow();
         self.fill_side(state.map.as_ref(), &colors);
         drop(state);
+        self.update_banner();
         self.area.queue_draw();
     }
 
@@ -712,9 +855,13 @@ impl VoiceMapView {
         while let Some(child) = self.voices.first_child() {
             self.voices.remove(&child);
         }
-        self.side.set_visible(map.is_some());
+        let missing = self.state.borrow().missing.clone();
+        self.side.set_visible(map.is_some() || !missing.is_empty());
+        self.findings_title.set_visible(map.is_some());
+        self.findings.set_visible(map.is_some());
         let Some(map) = map else {
             self.summary.set_text("");
+            self.append_missing(&missing);
             return;
         };
         let total: usize = map.people.iter().map(|p| p.samples).sum();
@@ -782,7 +929,7 @@ impl VoiceMapView {
                         "{} like {names}",
                         plural(person.strays, "sample sounds", "samples sound")
                     ),
-                    vec![index],
+                    [index].into_iter().chain(rivals).collect(),
                 ));
             }
             if person.due > 0 || person.settling > 0 {
@@ -842,8 +989,10 @@ impl VoiceMapView {
             }
         }
         findings.sort_by_key(|finding| finding.0);
+        let guests = self.state.borrow().guests.clone();
         let mut findings = findings
             .into_iter()
+            .filter(|finding| finding.4.iter().any(|person| !guests.contains(person)))
             .map(|(_, icon, title, subtitle, person)| (icon, title, subtitle, person))
             .collect::<Vec<_>>();
         if findings.is_empty() {
@@ -878,13 +1027,18 @@ impl VoiceMapView {
         }
 
         let mut order = (0..map.people.len()).collect::<Vec<_>>();
-        order.sort_by_key(|&i| map.people[i].name.to_lowercase());
+        order.sort_by_key(|&i| (guests.contains(&i), map.people[i].name.to_lowercase()));
         for index in order {
             let person = &map.people[index];
             let row = adw::ActionRow::builder()
                 .title(glib::markup_escape_text(&person.name))
                 .subtitle(format!(
-                    "{} · similarity {:.2}",
+                    "{}{} · similarity {:.2}",
+                    if guests.contains(&index) {
+                        "Not an attendee · "
+                    } else {
+                        ""
+                    },
                     plural(person.samples, "sample", "samples"),
                     person.median_similarity
                 ))
@@ -893,6 +1047,20 @@ impl VoiceMapView {
             row.add_prefix(&swatch(colors[index]));
             let view = self.clone();
             row.connect_activated(move |_| view.set_focus(vec![index], true));
+            self.voices.append(&row);
+        }
+        self.append_missing(&missing);
+    }
+
+    fn append_missing(&self, missing: &[String]) {
+        for name in missing {
+            let row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(name))
+                .subtitle("Attendee without a learned voice")
+                .build();
+            let image = gtk::Image::from_icon_name("avatar-default-symbolic");
+            image.add_css_class("dim-label");
+            row.add_prefix(&image);
             self.voices.append(&row);
         }
     }
@@ -1024,7 +1192,7 @@ fn draw_scene(
     let unit = state.base_scale(width, height) * state.zoom;
     draw_grid(state, cr, width, height, unit)?;
 
-    let dimmed = |person: usize| !state.focus.is_empty() && !state.focus.contains(&person);
+    let dimmed = |person: usize| state.faded(person);
     let point_radius = (1.6 + unit * 0.006).clamp(2.0, 4.5);
 
     cr.set_operator(cairo::Operator::Add);
@@ -1338,8 +1506,7 @@ fn draw_labels(
             Some(spot) => (spot, false),
             None => (candidates[0], true),
         };
-        let faded = !state.focus.is_empty() && !state.focus.contains(&index);
-        let alpha = if faded {
+        let alpha = if state.faded(index) {
             0.3
         } else if crowded {
             0.55
